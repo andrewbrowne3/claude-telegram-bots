@@ -88,3 +88,18 @@ or open (Ollama or any OpenAI-compatible server added with `kimi provider`).
   `--effort`, and no plan mode with `-p`, so plan mode is sent as an
   instruction. The bot system prompt is put in front of the first message of
   each session.
+
+### Creating an agent with a model
+
+    ./claude-agent.sh models                      # what you can pick
+    ./claude-agent.sh new-agent research \
+        --model anthropic/claude-sonnet-5-6 \
+        --token "<token from @BotFather>" \
+        --prompt "You help with research." --start
+    ./claude-agent.sh set-model research anthropic/claude-opus-5   # change later
+
+`new-agent` writes `.env.<name>` (chmod 600) with `DEFAULT_MODEL`, installs the
+`kimi-agent@.service` template (from `systemd/`) pointing at this folder, and
+with `--start` enables `kimi-agent@<name>`. It refuses unknown models, existing
+agents, and names already used by a Claude Code bot. An open model shows up in
+`models` once it is added to Kimi as a provider.

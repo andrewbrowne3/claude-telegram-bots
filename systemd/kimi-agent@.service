@@ -1,0 +1,16 @@
+[Unit]
+Description=Kimi Code Agent Telegram bot (instance %i)
+After=network.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.kimi-code/bin:%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=INSTANCE=%i
+Environment=AGENT_BACKEND=kimi
+WorkingDirectory=%h
+ExecStart=@SCRIPT_DIR@/claude-agent.sh _bot_loop
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
