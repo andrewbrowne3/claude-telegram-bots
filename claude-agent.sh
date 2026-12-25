@@ -195,7 +195,6 @@ _bot_status() {
     fi
 }
 
-# Internal: the actual bot polling loop (run via nohup)
 _bot_model_list() {  # $1 = closed | open
     local models
     models=$(_kimi_models_of_kind "$1")
@@ -208,16 +207,22 @@ _bot_model_list() {  # $1 = closed | open
 }
 
 _bot_switch_model() {  # $1 = chat id, $2 = model alias
-    local chat_id="$1" model="$2" settings="$SCRIPT_DIR/.env${INSTANCE:+.$INSTANCE}"
+    local chat_id="$1" model="$2"
     if ! _kimi_models | grep -qxF -- "$model"; then
         _tg_send "$chat_id" "Unknown model '$model'. Send /model os_list or /model closed_list to see the choices."
         return
     fi
-    _set_env_model "$settings" "$model"
     DEFAULT_MODEL="$model"
-    _tg_send "$chat_id" "Model set to $model. The next message uses it."
+    if [[ -n "$INSTANCE" ]]; then
+        # Save to this agent's own file only; never to the shared .env, which every agent reads.
+        _set_env_model "$SCRIPT_DIR/.env.$INSTANCE" "$model"
+        _tg_send "$chat_id" "Model set to $model. The next message uses it."
+    else
+        _tg_send "$chat_id" "Model set to $model until this bot restarts. (This bot has no agent name, so there is no settings file of its own to save it in.)"
+    fi
 }
 
+# Internal: the actual bot polling loop (run via nohup)
 cmd__bot_loop() {
     local offset=0
 
@@ -1252,25 +1257,44 @@ cmd_models() {
     done
 }
 
-_kimi_model_kind() {  # closed = anthropic provider, open = any other provider
-    local provider ptype
-    provider=$(awk -v h="[models.\"$1\"]" '$0==h{f=1;next} /^\[/{f=0} f && /^provider *=/{sub(/^provider *= *"/,""); sub(/".*/,""); print; exit}' "$KIMI_CONFIG" 2>/dev/null)
-    ptype=$(awk -v h="[providers.$provider]" '$0==h{f=1;next} /^\[/{f=0} f && /^type *=/{sub(/^type *= *"/,""); sub(/".*/,""); print; exit}' "$KIMI_CONFIG" 2>/dev/null)
-    [[ "$ptype" == "anthropic" ]] && echo closed || echo open
+# Closed = weights not public. Matched against the start of each model's provider
+# name in ~/.kimi-code/config.toml. Any other provider (ollama, vllm, ...) counts as open.
+# Override with CLOSED_PROVIDERS in .env if you add another closed vendor.
+CLOSED_PROVIDERS="${CLOSED_PROVIDERS:-anthropic openai azure google gemini vertex xai grok cohere perplexity}"
+
+_kimi_model_providers() {  # "alias<TAB>provider" for every model; handles quoted and bare names
+    awk '
+        /^[[:space:]]*\[/ {
+            model = ""
+            if (match($0, /^[[:space:]]*\[models\."[^"]+"\]/)) {
+                model = $0; sub(/^[[:space:]]*\[models\."/, "", model); sub(/"\].*/, "", model)
+            } else if (match($0, /^[[:space:]]*\[models\.[^]."]+\]/)) {
+                model = $0; sub(/^[[:space:]]*\[models\./, "", model); sub(/\].*/, "", model)
+            }
+            next
+        }
+        model != "" && /^[[:space:]]*provider[[:space:]]*=/ {
+            p = $0; sub(/^[^=]*=[[:space:]]*/, "", p); gsub(/["\047]/, "", p); sub(/[[:space:]#].*/, "", p)
+            print model "\t" p; model = ""
+        }' "$KIMI_CONFIG" 2>/dev/null
 }
 
 _kimi_models_of_kind() {  # $1 = closed | open
-    local m
-    _kimi_models | while read -r m; do
-        if [[ "$(_kimi_model_kind "$m")" == "$1" ]]; then echo "$m"; fi
-    done
+    local m p c kind
+    while IFS=$'\t' read -r m p; do
+        kind=open
+        for c in $CLOSED_PROVIDERS; do
+            [[ "${p,,}" == "$c"* ]] && { kind=closed; break; }
+        done
+        [[ "$kind" == "$1" ]] && echo "$m"
+    done < <(_kimi_model_providers)
 }
 
 _set_env_model() {  # $1 = settings file, $2 = model alias
     if grep -q '^DEFAULT_MODEL=' "$1"; then
         sed -i "s#^DEFAULT_MODEL=.*#DEFAULT_MODEL=\"$2\"#" "$1"
     else
-        echo "DEFAULT_MODEL=\"$2\"" >> "$1"
+        ( umask 077; echo "DEFAULT_MODEL=\"$2\"" >> "$1" )
     fi
 }
 

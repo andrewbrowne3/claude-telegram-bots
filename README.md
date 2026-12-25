@@ -103,8 +103,8 @@ or open (Ollama or any OpenAI-compatible server added with `kimi provider`).
 Send one of these to a running agent's bot:
 
 - `/model` — show the current model
-- `/model os_list` — list the open models (any provider other than `anthropic`)
-- `/model closed_list` — list the closed models (the `anthropic` provider)
+- `/model os_list` — list the open models (providers not in `CLOSED_PROVIDERS`, e.g. ollama)
+- `/model closed_list` — list the closed models (anthropic, openai, google, ... set by `CLOSED_PROVIDERS`)
 - `/model <name>` — switch to a model, for example `/model anthropic/claude-opus-5`
 
 The choice is saved to that agent's `.env.<name>` and used from the next message on.
