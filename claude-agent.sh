@@ -6,9 +6,10 @@
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
-LOG_DIR="$HOME/claude-logs"
-CRON_TAG="# claude-agent"
-PIDFILE="$HOME/.claude-telegram-bot.pid"
+INSTANCE="${INSTANCE:-}"                        # e.g. "browne" → a per-project bot with its own token/session
+LOG_DIR="$HOME/claude-logs${INSTANCE:+/$INSTANCE}"
+CRON_TAG="# claude-agent${INSTANCE:+-$INSTANCE}"
+PIDFILE="$HOME/.claude-telegram-bot${INSTANCE:+-$INSTANCE}.pid"
 
 # ── Load secrets from .env (gitignored) ──────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,7 +25,11 @@ DEFAULT_TOOLS="Bash,Read,Edit,Write,Glob,Grep"
 DEFAULT_MODEL=""           # e.g. opus, sonnet — leave empty for default
 DEFAULT_EFFORT=""          # e.g. high — leave empty for default
 BOT_SYSTEM_PROMPT=""
-PLAN_DIR="$HOME/claude-plans"  # where plans are stored
+PLAN_DIR="$HOME/claude-plans${INSTANCE:+/$INSTANCE}"  # where plans are stored
+
+# ── Per-instance overrides (token, system prompt, tools) loaded LAST so they
+#    win over the defaults above — e.g. .env.browne for INSTANCE=browne. ──
+[[ -n "$INSTANCE" && -f "$SCRIPT_DIR/.env.$INSTANCE" ]] && set -a && source "$SCRIPT_DIR/.env.$INSTANCE" && set +a
 
 mkdir -p "$LOG_DIR" "$PLAN_DIR"
 
@@ -391,6 +396,17 @@ Working dir: $PWD"
                     fi
                 fi
 
+                # Wait if a room-waker wake script is already resuming this same
+                # session, so the two never collide on one --resume target.
+                if [[ -n "${prev_session:-}" ]]; then
+                    local wait_tries=0
+                    while pgrep -f -- "--resume $prev_session" >/dev/null 2>&1 && [[ $wait_tries -lt 60 ]]; do
+                        echo "[$(date)] Waiting for room-waker run on session $prev_session to finish..."
+                        sleep 10
+                        wait_tries=$((wait_tries + 1))
+                    done
+                fi
+
                 echo "[$(date)] Running: ${cmd[*]} \"${text}\""
                 local result exit_code=0
                 result=$(timeout 600 "${cmd[@]}" -- "$text" 2>&1) || exit_code=$?
@@ -403,6 +419,13 @@ Working dir: $PWD"
                 if [[ -n "$new_session_id" ]]; then
                     echo "$new_session_id" > "$session_file"
                     echo "[$(date)] Session saved: $new_session_id"
+                fi
+
+                # Claude exits 0 even when --resume targets a missing conversation ("No conversation found ...").
+                # Force retry when the output isn't valid claude JSON.
+                if [[ $exit_code -eq 0 ]] && ! echo "$result" | jq -e 'has("result")' >/dev/null 2>&1; then
+                    echo "[$(date)] Claude returned non-JSON output; forcing retry without resume"
+                    exit_code=1
                 fi
 
                 if [[ $exit_code -eq 0 ]]; then
