@@ -1,7 +1,7 @@
 #!/bin/bash
 # claude-agent.sh — Claude Code automation for server + Telegram two-way chat
 # Your setup: SSH into server, tmux sessions, notifications via ntfy/Telegram
-# Dependencies: claude, curl, jq (that's it)
+# Dependencies: kimi (or claude, see AGENT_BACKEND), curl, jq
 
 set -euo pipefail
 
@@ -22,14 +22,23 @@ TG_BOT_TOKEN="${TG_BOT_TOKEN:-}"
 TG_CHAT_ID="${TG_CHAT_ID:-}"
 ALLOWED_CHAT_IDS="${ALLOWED_CHAT_IDS:-}"
 DEFAULT_TOOLS="Bash,Read,Edit,Write,Glob,Grep"
-DEFAULT_MODEL=""           # e.g. opus, sonnet — leave empty for default
-DEFAULT_EFFORT=""          # e.g. high — leave empty for default
+DEFAULT_MODEL="${DEFAULT_MODEL:-}"   # kimi: a model alias from `kimi` config, e.g. anthropic/claude-sonnet-5-6
+                                     # (closed) or an Ollama/OpenAI-compatible alias (open). Empty = default_model.
+DEFAULT_EFFORT="${DEFAULT_EFFORT:-}" # claude only; ignored by kimi
+# Which harness runs the agent: kimi (Kimi Code, any open or closed model) or claude (Claude Code).
+AGENT_BACKEND="${AGENT_BACKEND:-kimi}"
 BOT_SYSTEM_PROMPT=""
 PLAN_DIR="$HOME/claude-plans${INSTANCE:+/$INSTANCE}"  # where plans are stored
 
 # ── Per-instance overrides (token, system prompt, tools) loaded LAST so they
 #    win over the defaults above — e.g. .env.browne for INSTANCE=browne. ──
 [[ -n "$INSTANCE" && -f "$SCRIPT_DIR/.env.$INSTANCE" ]] && set -a && source "$SCRIPT_DIR/.env.$INSTANCE" && set +a
+
+if [[ "$AGENT_BACKEND" == "kimi" ]]; then
+    AGENT_BIN="$SCRIPT_DIR/agent-cli"       # translates claude-style flags to kimi, returns claude-style json
+else
+    AGENT_BIN="$(command -v claude 2>/dev/null || echo claude)"
+fi
 
 mkdir -p "$LOG_DIR" "$PLAN_DIR"
 
@@ -302,7 +311,7 @@ Working dir: $PWD"
                     /cancel)
                         # Cancel running tasks AND pending plans
                         local killed=0
-                        for pid in $(pgrep -f "claude -p" 2>/dev/null); do
+                        for pid in $(pgrep -f "claude -p|agent-cli -p|kimi -p" 2>/dev/null); do
                             kill "$pid" 2>/dev/null && killed=$((killed + 1))
                         done
                         # Also cancel pending plan
@@ -373,8 +382,7 @@ Working dir: $PWD"
                 local session_file="$LOG_DIR/tg-session-${chat_id}.id"
 
                 # Check for existing session to continue
-                local claude_bin
-                claude_bin=$(command -v claude 2>/dev/null || echo "/home/andrew/.nvm/versions/node/v24.3.0/bin/claude")
+                local claude_bin="$AGENT_BIN"
 
                 local cmd=("$claude_bin" -p --output-format json --allowedTools "$DEFAULT_TOOLS" --dangerously-skip-permissions)
                 [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
@@ -503,7 +511,7 @@ Your plan should include:
 
 Output ONLY the plan, formatted in markdown."
 
-    local cmd=(claude -p --output-format json --permission-mode plan)
+    local cmd=("$AGENT_BIN" -p --output-format json --permission-mode plan)
     [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
     cmd+=("$plan_prompt")
 
@@ -599,7 +607,7 @@ Plan:
 $plan_text"
 
     local logfile="$LOG_DIR/${plan_id}-exec.json"
-    local cmd=(claude -p --output-format json --allowedTools "$DEFAULT_TOOLS" --dangerously-skip-permissions)
+    local cmd=("$AGENT_BIN" -p --output-format json --allowedTools "$DEFAULT_TOOLS" --dangerously-skip-permissions)
     [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
     [[ -n "$DEFAULT_EFFORT" ]] && cmd+=(--effort "$DEFAULT_EFFORT")
     cmd+=("$exec_prompt")
@@ -655,7 +663,7 @@ Original task: $prompt
 
 Create a revised plan incorporating this feedback. Output ONLY the revised plan in markdown."
 
-    local cmd=(claude -p --output-format json --permission-mode plan)
+    local cmd=("$AGENT_BIN" -p --output-format json --permission-mode plan)
     [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
     cmd+=("$revise_prompt")
 
@@ -770,7 +778,7 @@ cmd_run() {
         return 1
     fi
 
-    local cmd=(claude -p --output-format json --allowedTools "$tools")
+    local cmd=("$AGENT_BIN" -p --output-format json --allowedTools "$tools")
     [[ -n "$model" ]] && cmd+=(--model "$model")
     [[ -n "$effort" ]] && cmd+=(--effort "$effort")
     [[ -n "$max_turns" ]] && cmd+=(--max-turns "$max_turns")
@@ -1011,7 +1019,7 @@ cmd_ntfy_listen() {
         echo "[$(date)] Received: $msg"
 
         local logfile="$LOG_DIR/ntfy-$(date +%Y%m%d-%H%M%S).json"
-        local cmd=(claude -p --output-format json --allowedTools "$DEFAULT_TOOLS")
+        local cmd=("$AGENT_BIN" -p --output-format json --allowedTools "$DEFAULT_TOOLS")
         [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
         cmd+=("$msg")
 
@@ -1154,7 +1162,7 @@ SETTINGS
 
     echo ""
     echo "=== Dependency check ==="
-    for dep in claude curl jq; do
+    for dep in "$AGENT_BIN" curl jq; do
         if command -v "$dep" &>/dev/null; then
             echo "  [ok] $dep"
         else

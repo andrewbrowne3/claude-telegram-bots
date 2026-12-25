@@ -5,3 +5,5 @@ claude-logs/
 .sent_reminders
 *-bot.pid
 *-bot-session.id
+.env.*
+!.env.example
