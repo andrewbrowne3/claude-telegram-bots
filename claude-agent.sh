@@ -1286,8 +1286,9 @@ _kimi_models_of_kind() {  # $1 = closed | open
         for c in $CLOSED_PROVIDERS; do
             [[ "${p,,}" == "$c"* ]] && { kind=closed; break; }
         done
-        [[ "$kind" == "$1" ]] && echo "$m"
+        if [[ "$kind" == "$1" ]]; then echo "$m"; fi
     done < <(_kimi_model_providers)
+    return 0
 }
 
 _set_env_model() {  # $1 = settings file, $2 = model alias
@@ -1354,7 +1355,7 @@ USAGE
         echo "AGENT_BACKEND=kimi"
         echo "DEFAULT_MODEL=\"$model\""
         echo "TG_BOT_TOKEN=\"$token\""
-        [[ -n "$prompt" ]] && echo "BOT_SYSTEM_PROMPT=\"$prompt\""
+        if [[ -n "$prompt" ]]; then echo "BOT_SYSTEM_PROMPT=\"$prompt\""; fi
       } > "$envfile" )
     echo "Created $envfile (model: $model)"
 
