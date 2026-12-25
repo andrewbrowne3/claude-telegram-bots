@@ -196,6 +196,28 @@ _bot_status() {
 }
 
 # Internal: the actual bot polling loop (run via nohup)
+_bot_model_list() {  # $1 = closed | open
+    local models
+    models=$(_kimi_models_of_kind "$1")
+    if [[ -z "$models" ]]; then
+        echo "No $1 models are configured yet. Add a provider with: kimi provider add <url>"
+        return
+    fi
+    echo "$1 models (switch with /model <name>):"
+    echo "$models"
+}
+
+_bot_switch_model() {  # $1 = chat id, $2 = model alias
+    local chat_id="$1" model="$2" settings="$SCRIPT_DIR/.env${INSTANCE:+.$INSTANCE}"
+    if ! _kimi_models | grep -qxF -- "$model"; then
+        _tg_send "$chat_id" "Unknown model '$model'. Send /model os_list or /model closed_list to see the choices."
+        return
+    fi
+    _set_env_model "$settings" "$model"
+    DEFAULT_MODEL="$model"
+    _tg_send "$chat_id" "Model set to $model. The next message uses it."
+}
+
 cmd__bot_loop() {
     local offset=0
 
@@ -266,6 +288,7 @@ Modes:
 Commands:
 /plan <task> — create a plan (review before executing)
 /plans — list all plans
+/model — show or switch the model (/model os_list, /model closed_list, /model <name>)
 /new — start a fresh conversation
 /status — server status
 /jobs — scheduled and background jobs
@@ -282,7 +305,7 @@ MSG
                         continue
                         ;;
                     /help)
-                        _tg_send "$chat_id" "Send text to run immediately. Use /plan <task> for plan-first mode. Reply 'go' to approve, 'revise: feedback' to change, 'cancel' to discard."
+                        _tg_send "$chat_id" "Send text to run immediately. Use /plan <task> for plan-first mode. Reply 'go' to approve, 'revise: feedback' to change, 'cancel' to discard. Use /model os_list, /model closed_list, or /model <name> to see or change the model."
                         continue
                         ;;
                     /status)
@@ -329,6 +352,26 @@ Working dir: $PWD"
                         local plans_output
                         plans_output=$("$0" plan-list 2>&1)
                         _tg_send "$chat_id" "$plans_output"
+                        continue
+                        ;;
+                    /model|/model\ *)
+                        local model_arg
+                        read -r model_arg <<< "${text#/model}"
+                        case "$model_arg" in
+                            "")
+                                _tg_send "$chat_id" "Current model: ${DEFAULT_MODEL:-Kimi default}
+Switch with /model <name>, or list them with /model os_list or /model closed_list."
+                                ;;
+                            os_list)
+                                _tg_send "$chat_id" "$(_bot_model_list open)"
+                                ;;
+                            closed_list)
+                                _tg_send "$chat_id" "$(_bot_model_list closed)"
+                                ;;
+                            *)
+                                _bot_switch_model "$chat_id" "$model_arg"
+                                ;;
+                        esac
                         continue
                         ;;
                     /plan\ *)
@@ -1209,6 +1252,28 @@ cmd_models() {
     done
 }
 
+_kimi_model_kind() {  # closed = anthropic provider, open = any other provider
+    local provider ptype
+    provider=$(awk -v h="[models.\"$1\"]" '$0==h{f=1;next} /^\[/{f=0} f && /^provider *=/{sub(/^provider *= *"/,""); sub(/".*/,""); print; exit}' "$KIMI_CONFIG" 2>/dev/null)
+    ptype=$(awk -v h="[providers.$provider]" '$0==h{f=1;next} /^\[/{f=0} f && /^type *=/{sub(/^type *= *"/,""); sub(/".*/,""); print; exit}' "$KIMI_CONFIG" 2>/dev/null)
+    [[ "$ptype" == "anthropic" ]] && echo closed || echo open
+}
+
+_kimi_models_of_kind() {  # $1 = closed | open
+    local m
+    _kimi_models | while read -r m; do
+        if [[ "$(_kimi_model_kind "$m")" == "$1" ]]; then echo "$m"; fi
+    done
+}
+
+_set_env_model() {  # $1 = settings file, $2 = model alias
+    if grep -q '^DEFAULT_MODEL=' "$1"; then
+        sed -i "s#^DEFAULT_MODEL=.*#DEFAULT_MODEL=\"$2\"#" "$1"
+    else
+        echo "DEFAULT_MODEL=\"$2\"" >> "$1"
+    fi
+}
+
 cmd_new_agent() {
     local name="" model="" token="" prompt="" prompt_file="" start=false
     while [[ $# -gt 0 ]]; do
@@ -1299,11 +1364,7 @@ cmd_set_model() {
     local envfile="$SCRIPT_DIR/.env.$name"
     [[ -f "$envfile" ]] || { echo "No agent called '$name' ($envfile not found)." >&2; return 1; }
     _kimi_models | grep -qxF -- "$model" || { echo "Kimi Code has no model called '$model'." >&2; cmd_models >&2; return 1; }
-    if grep -q '^DEFAULT_MODEL=' "$envfile"; then
-        sed -i "s#^DEFAULT_MODEL=.*#DEFAULT_MODEL=\"$model\"#" "$envfile"
-    else
-        echo "DEFAULT_MODEL=\"$model\"" >> "$envfile"
-    fi
+    _set_env_model "$envfile" "$model"
     echo "'$name' now uses $model."
     if systemctl --user is-active "kimi-agent@$name" &>/dev/null; then
         systemctl --user restart "kimi-agent@$name" && echo "Restarted kimi-agent@$name"

@@ -98,6 +98,17 @@ or open (Ollama or any OpenAI-compatible server added with `kimi provider`).
         --prompt "You help with research." --start
     ./claude-agent.sh set-model research anthropic/claude-opus-5   # change later
 
+### Switching the model from Telegram
+
+Send one of these to a running agent's bot:
+
+- `/model` — show the current model
+- `/model os_list` — list the open models (any provider other than `anthropic`)
+- `/model closed_list` — list the closed models (the `anthropic` provider)
+- `/model <name>` — switch to a model, for example `/model anthropic/claude-opus-5`
+
+The choice is saved to that agent's `.env.<name>` and used from the next message on.
+
 `new-agent` writes `.env.<name>` (chmod 600) with `DEFAULT_MODEL`, installs the
 `kimi-agent@.service` template (from `systemd/`) pointing at this folder, and
 with `--start` enables `kimi-agent@<name>`. It refuses unknown models, existing
