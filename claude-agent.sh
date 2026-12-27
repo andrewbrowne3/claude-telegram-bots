@@ -1,14 +1,15 @@
 #!/bin/bash
 # claude-agent.sh — Claude Code automation for server + Telegram two-way chat
 # Your setup: SSH into server, tmux sessions, notifications via ntfy/Telegram
-# Dependencies: claude, curl, jq (that's it)
+# Dependencies: kimi (or claude, see AGENT_BACKEND), curl, jq
 
 set -euo pipefail
 
 SCRIPT_NAME="$(basename "$0")"
-LOG_DIR="$HOME/claude-logs"
-CRON_TAG="# claude-agent"
-PIDFILE="$HOME/.claude-telegram-bot.pid"
+INSTANCE="${INSTANCE:-}"                        # e.g. "browne" → a per-project bot with its own token/session
+LOG_DIR="$HOME/claude-logs${INSTANCE:+/$INSTANCE}"
+CRON_TAG="# claude-agent${INSTANCE:+-$INSTANCE}"
+PIDFILE="$HOME/.claude-telegram-bot${INSTANCE:+-$INSTANCE}.pid"
 
 # ── Load secrets from .env (gitignored) ──────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,10 +22,23 @@ TG_BOT_TOKEN="${TG_BOT_TOKEN:-}"
 TG_CHAT_ID="${TG_CHAT_ID:-}"
 ALLOWED_CHAT_IDS="${ALLOWED_CHAT_IDS:-}"
 DEFAULT_TOOLS="Bash,Read,Edit,Write,Glob,Grep"
-DEFAULT_MODEL=""           # e.g. opus, sonnet — leave empty for default
-DEFAULT_EFFORT=""          # e.g. high — leave empty for default
+DEFAULT_MODEL="${DEFAULT_MODEL:-}"   # kimi: a model alias from `kimi` config, e.g. anthropic/claude-sonnet-5-6
+                                     # (closed) or an Ollama/OpenAI-compatible alias (open). Empty = default_model.
+DEFAULT_EFFORT="${DEFAULT_EFFORT:-}" # claude only; ignored by kimi
+# Which harness runs the agent: kimi (Kimi Code, any open or closed model) or claude (Claude Code).
+AGENT_BACKEND="${AGENT_BACKEND:-kimi}"
 BOT_SYSTEM_PROMPT=""
-PLAN_DIR="$HOME/claude-plans"  # where plans are stored
+PLAN_DIR="$HOME/claude-plans${INSTANCE:+/$INSTANCE}"  # where plans are stored
+
+# ── Per-instance overrides (token, system prompt, tools) loaded LAST so they
+#    win over the defaults above — e.g. .env.browne for INSTANCE=browne. ──
+[[ -n "$INSTANCE" && -f "$SCRIPT_DIR/.env.$INSTANCE" ]] && set -a && source "$SCRIPT_DIR/.env.$INSTANCE" && set +a
+
+if [[ "$AGENT_BACKEND" == "kimi" ]]; then
+    AGENT_BIN="$SCRIPT_DIR/agent-cli"       # translates claude-style flags to kimi, returns claude-style json
+else
+    AGENT_BIN="$(command -v claude 2>/dev/null || echo claude)"
+fi
 
 mkdir -p "$LOG_DIR" "$PLAN_DIR"
 
@@ -181,6 +195,33 @@ _bot_status() {
     fi
 }
 
+_bot_model_list() {  # $1 = closed | open
+    local models
+    models=$(_kimi_models_of_kind "$1")
+    if [[ -z "$models" ]]; then
+        echo "No $1 models are configured yet. Add a provider with: kimi provider add <url>"
+        return
+    fi
+    echo "$1 models (switch with /model <name>):"
+    echo "$models"
+}
+
+_bot_switch_model() {  # $1 = chat id, $2 = model alias
+    local chat_id="$1" model="$2"
+    if ! _kimi_models | grep -qxF -- "$model"; then
+        _tg_send "$chat_id" "Unknown model '$model'. Send /model os_list or /model closed_list to see the choices."
+        return
+    fi
+    DEFAULT_MODEL="$model"
+    if [[ -n "$INSTANCE" ]]; then
+        # Save to this agent's own file only; never to the shared .env, which every agent reads.
+        _set_env_model "$SCRIPT_DIR/.env.$INSTANCE" "$model"
+        _tg_send "$chat_id" "Model set to $model. The next message uses it."
+    else
+        _tg_send "$chat_id" "Model set to $model until this bot restarts. (This bot has no agent name, so there is no settings file of its own to save it in.)"
+    fi
+}
+
 # Internal: the actual bot polling loop (run via nohup)
 cmd__bot_loop() {
     local offset=0
@@ -252,6 +293,7 @@ Modes:
 Commands:
 /plan <task> — create a plan (review before executing)
 /plans — list all plans
+/model — show or switch the model (/model os_list, /model closed_list, /model <name>)
 /new — start a fresh conversation
 /status — server status
 /jobs — scheduled and background jobs
@@ -268,7 +310,7 @@ MSG
                         continue
                         ;;
                     /help)
-                        _tg_send "$chat_id" "Send text to run immediately. Use /plan <task> for plan-first mode. Reply 'go' to approve, 'revise: feedback' to change, 'cancel' to discard."
+                        _tg_send "$chat_id" "Send text to run immediately. Use /plan <task> for plan-first mode. Reply 'go' to approve, 'revise: feedback' to change, 'cancel' to discard. Use /model os_list, /model closed_list, or /model <name> to see or change the model."
                         continue
                         ;;
                     /status)
@@ -297,7 +339,7 @@ Working dir: $PWD"
                     /cancel)
                         # Cancel running tasks AND pending plans
                         local killed=0
-                        for pid in $(pgrep -f "claude -p" 2>/dev/null); do
+                        for pid in $(pgrep -f "claude -p|agent-cli -p|kimi -p" 2>/dev/null); do
                             kill "$pid" 2>/dev/null && killed=$((killed + 1))
                         done
                         # Also cancel pending plan
@@ -315,6 +357,26 @@ Working dir: $PWD"
                         local plans_output
                         plans_output=$("$0" plan-list 2>&1)
                         _tg_send "$chat_id" "$plans_output"
+                        continue
+                        ;;
+                    /model|/model\ *)
+                        local model_arg
+                        read -r model_arg <<< "${text#/model}"
+                        case "$model_arg" in
+                            "")
+                                _tg_send "$chat_id" "Current model: ${DEFAULT_MODEL:-Kimi default}
+Switch with /model <name>, or list them with /model os_list or /model closed_list."
+                                ;;
+                            os_list)
+                                _tg_send "$chat_id" "$(_bot_model_list open)"
+                                ;;
+                            closed_list)
+                                _tg_send "$chat_id" "$(_bot_model_list closed)"
+                                ;;
+                            *)
+                                _bot_switch_model "$chat_id" "$model_arg"
+                                ;;
+                        esac
                         continue
                         ;;
                     /plan\ *)
@@ -368,8 +430,7 @@ Working dir: $PWD"
                 local session_file="$LOG_DIR/tg-session-${chat_id}.id"
 
                 # Check for existing session to continue
-                local claude_bin
-                claude_bin=$(command -v claude 2>/dev/null || echo "/home/andrew/.nvm/versions/node/v24.3.0/bin/claude")
+                local claude_bin="$AGENT_BIN"
 
                 local cmd=("$claude_bin" -p --output-format json --allowedTools "$DEFAULT_TOOLS" --dangerously-skip-permissions)
                 [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
@@ -391,6 +452,17 @@ Working dir: $PWD"
                     fi
                 fi
 
+                # Wait if a room-waker wake script is already resuming this same
+                # session, so the two never collide on one --resume target.
+                if [[ -n "${prev_session:-}" ]]; then
+                    local wait_tries=0
+                    while pgrep -f -- "--resume $prev_session" >/dev/null 2>&1 && [[ $wait_tries -lt 60 ]]; do
+                        echo "[$(date)] Waiting for room-waker run on session $prev_session to finish..."
+                        sleep 10
+                        wait_tries=$((wait_tries + 1))
+                    done
+                fi
+
                 echo "[$(date)] Running: ${cmd[*]} \"${text}\""
                 local result exit_code=0
                 result=$(timeout 600 "${cmd[@]}" -- "$text" 2>&1) || exit_code=$?
@@ -403,6 +475,13 @@ Working dir: $PWD"
                 if [[ -n "$new_session_id" ]]; then
                     echo "$new_session_id" > "$session_file"
                     echo "[$(date)] Session saved: $new_session_id"
+                fi
+
+                # Claude exits 0 even when --resume targets a missing conversation ("No conversation found ...").
+                # Force retry when the output isn't valid claude JSON.
+                if [[ $exit_code -eq 0 ]] && ! echo "$result" | jq -e 'has("result")' >/dev/null 2>&1; then
+                    echo "[$(date)] Claude returned non-JSON output; forcing retry without resume"
+                    exit_code=1
                 fi
 
                 if [[ $exit_code -eq 0 ]]; then
@@ -480,7 +559,7 @@ Your plan should include:
 
 Output ONLY the plan, formatted in markdown."
 
-    local cmd=(claude -p --output-format json --permission-mode plan)
+    local cmd=("$AGENT_BIN" -p --output-format json --permission-mode plan)
     [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
     cmd+=("$plan_prompt")
 
@@ -576,7 +655,7 @@ Plan:
 $plan_text"
 
     local logfile="$LOG_DIR/${plan_id}-exec.json"
-    local cmd=(claude -p --output-format json --allowedTools "$DEFAULT_TOOLS" --dangerously-skip-permissions)
+    local cmd=("$AGENT_BIN" -p --output-format json --allowedTools "$DEFAULT_TOOLS" --dangerously-skip-permissions)
     [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
     [[ -n "$DEFAULT_EFFORT" ]] && cmd+=(--effort "$DEFAULT_EFFORT")
     cmd+=("$exec_prompt")
@@ -632,7 +711,7 @@ Original task: $prompt
 
 Create a revised plan incorporating this feedback. Output ONLY the revised plan in markdown."
 
-    local cmd=(claude -p --output-format json --permission-mode plan)
+    local cmd=("$AGENT_BIN" -p --output-format json --permission-mode plan)
     [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
     cmd+=("$revise_prompt")
 
@@ -747,7 +826,7 @@ cmd_run() {
         return 1
     fi
 
-    local cmd=(claude -p --output-format json --allowedTools "$tools")
+    local cmd=("$AGENT_BIN" -p --output-format json --allowedTools "$tools")
     [[ -n "$model" ]] && cmd+=(--model "$model")
     [[ -n "$effort" ]] && cmd+=(--effort "$effort")
     [[ -n "$max_turns" ]] && cmd+=(--max-turns "$max_turns")
@@ -988,7 +1067,7 @@ cmd_ntfy_listen() {
         echo "[$(date)] Received: $msg"
 
         local logfile="$LOG_DIR/ntfy-$(date +%Y%m%d-%H%M%S).json"
-        local cmd=(claude -p --output-format json --allowedTools "$DEFAULT_TOOLS")
+        local cmd=("$AGENT_BIN" -p --output-format json --allowedTools "$DEFAULT_TOOLS")
         [[ -n "$DEFAULT_MODEL" ]] && cmd+=(--model "$DEFAULT_MODEL")
         cmd+=("$msg")
 
@@ -1131,7 +1210,7 @@ SETTINGS
 
     echo ""
     echo "=== Dependency check ==="
-    for dep in claude curl jq; do
+    for dep in "$AGENT_BIN" curl jq; do
         if command -v "$dep" &>/dev/null; then
             echo "  [ok] $dep"
         else
@@ -1159,9 +1238,173 @@ cmd__notify_hook() {
 #  HELP
 # ══════════════════════════════════════════════════════════════
 
+# ══════════════════════════════════════════════════════════════
+#  AGENT CREATION (pick the model when the agent is made)
+# ══════════════════════════════════════════════════════════════
+
+KIMI_CONFIG="${KIMI_CONFIG:-$HOME/.kimi-code/config.toml}"
+
+_kimi_models() {  # every model alias Kimi knows, one per line
+    grep -oP '^\[models\."\K[^"]+' "$KIMI_CONFIG" 2>/dev/null
+}
+
+cmd_models() {
+    local def
+    def=$(grep -oP '^default_model\s*=\s*"\K[^"]+' "$KIMI_CONFIG" 2>/dev/null)
+    echo "Models Kimi Code can use (add more with: kimi provider catalog add <provider>):"
+    _kimi_models | while read -r m; do
+        [[ "$m" == "$def" ]] && echo "  $m   (default)" || echo "  $m"
+    done
+}
+
+# Closed = weights not public. Matched against the start of each model's provider
+# name in ~/.kimi-code/config.toml. Any other provider (ollama, vllm, ...) counts as open.
+# Override with CLOSED_PROVIDERS in .env if you add another closed vendor.
+CLOSED_PROVIDERS="${CLOSED_PROVIDERS:-anthropic openai azure google gemini vertex xai grok cohere perplexity}"
+
+_kimi_model_providers() {  # "alias<TAB>provider" for every model; handles quoted and bare names
+    awk '
+        /^[[:space:]]*\[/ {
+            model = ""
+            if (match($0, /^[[:space:]]*\[models\."[^"]+"\]/)) {
+                model = $0; sub(/^[[:space:]]*\[models\."/, "", model); sub(/"\].*/, "", model)
+            } else if (match($0, /^[[:space:]]*\[models\.[^]."]+\]/)) {
+                model = $0; sub(/^[[:space:]]*\[models\./, "", model); sub(/\].*/, "", model)
+            }
+            next
+        }
+        model != "" && /^[[:space:]]*provider[[:space:]]*=/ {
+            p = $0; sub(/^[^=]*=[[:space:]]*/, "", p); gsub(/["\047]/, "", p); sub(/[[:space:]#].*/, "", p)
+            print model "\t" p; model = ""
+        }' "$KIMI_CONFIG" 2>/dev/null
+}
+
+_kimi_models_of_kind() {  # $1 = closed | open
+    local m p c kind
+    while IFS=$'\t' read -r m p; do
+        kind=open
+        for c in $CLOSED_PROVIDERS; do
+            [[ "${p,,}" == "$c"* ]] && { kind=closed; break; }
+        done
+        if [[ "$kind" == "$1" ]]; then echo "$m"; fi
+    done < <(_kimi_model_providers)
+    return 0
+}
+
+_set_env_model() {  # $1 = settings file, $2 = model alias
+    if grep -q '^DEFAULT_MODEL=' "$1"; then
+        sed -i "s#^DEFAULT_MODEL=.*#DEFAULT_MODEL=\"$2\"#" "$1"
+    else
+        ( umask 077; echo "DEFAULT_MODEL=\"$2\"" >> "$1" )
+    fi
+}
+
+cmd_new_agent() {
+    local name="" model="" token="" prompt="" prompt_file="" start=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -m|--model)       model="$2"; shift 2 ;;
+            -t|--token)       token="$2"; shift 2 ;;
+            -p|--prompt)      prompt="$2"; shift 2 ;;
+            -f|--prompt-file) prompt_file="$2"; shift 2 ;;
+            --start)          start=true; shift ;;
+            -*)               echo "Unknown option: $1" >&2; return 1 ;;
+            *)                name="$1"; shift ;;
+        esac
+    done
+
+    if [[ -z "$name" || -z "$model" || -z "$token" ]]; then
+        cat >&2 <<USAGE
+Usage: $SCRIPT_NAME new-agent <name> --model <model> --token <telegram bot token>
+                          [--prompt "system prompt" | --prompt-file file] [--start]
+See the models you can pick with: $SCRIPT_NAME models
+USAGE
+        return 1
+    fi
+    if [[ ! "$name" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+        echo "Name must be lowercase letters, digits, - or _ (it becomes the service name)." >&2
+        return 1
+    fi
+    if ! _kimi_models | grep -qxF -- "$model"; then
+        echo "Kimi Code has no model called '$model'." >&2
+        cmd_models >&2
+        return 1
+    fi
+
+    local envfile="$SCRIPT_DIR/.env.$name"
+    if [[ -e "$envfile" ]]; then
+        echo "An agent called '$name' already exists ($envfile). To change its model: $SCRIPT_NAME set-model $name <model>" >&2
+        return 1
+    fi
+    # Same name as a live Claude Code bot would share its log and session folders.
+    if [[ -e "$HOME/claude-telegram-bots/.env.$name" ]] || systemctl --user is-enabled "claude-agent@$name" &>/dev/null; then
+        echo "'$name' is already a Claude Code bot. Pick a different name so their sessions do not collide." >&2
+        return 1
+    fi
+
+    [[ -n "$prompt_file" ]] && prompt=$(cat "$prompt_file")
+    # The file is bash-sourced: refuse characters that would run as code.
+    if [[ "$prompt$token" == *'`'* || "$prompt$token" == *'$'* || "$prompt$token" == *'"'* ]]; then
+        echo 'The prompt and token cannot contain ` $ or " (the settings file is read by bash).' >&2
+        return 1
+    fi
+
+    ( umask 077
+      {
+        echo "# Agent '$name', created $(date -I)"
+        echo "AGENT_BACKEND=kimi"
+        echo "DEFAULT_MODEL=\"$model\""
+        echo "TG_BOT_TOKEN=\"$token\""
+        if [[ -n "$prompt" ]]; then echo "BOT_SYSTEM_PROMPT=\"$prompt\""; fi
+      } > "$envfile" )
+    echo "Created $envfile (model: $model)"
+
+    if [[ ! -f "$SCRIPT_DIR/.env" ]]; then
+        echo "Note: $SCRIPT_DIR/.env is missing, so TG_CHAT_ID / ALLOWED_CHAT_IDS are not set."
+        echo "      Copy them in from ~/claude-telegram-bots/.env before starting."
+    fi
+
+    local unit_dir="$HOME/.config/systemd/user"
+    local unit="$unit_dir/kimi-agent@.service"
+    mkdir -p "$unit_dir"
+    if [[ ! -f "$unit" ]] || ! grep -qF "$SCRIPT_DIR/claude-agent.sh" "$unit"; then
+        sed "s#@SCRIPT_DIR@#$SCRIPT_DIR#" "$SCRIPT_DIR/systemd/kimi-agent@.service" > "$unit"
+        systemctl --user daemon-reload
+        echo "Installed $unit"
+    fi
+
+    if $start; then
+        systemctl --user enable --now "kimi-agent@$name"
+        echo "Started kimi-agent@$name"
+    else
+        echo "Start it with: systemctl --user enable --now kimi-agent@$name"
+    fi
+}
+
+cmd_set_model() {
+    local name="${1:-}" model="${2:-}"
+    if [[ -z "$name" || -z "$model" ]]; then
+        echo "Usage: $SCRIPT_NAME set-model <name> <model>" >&2; return 1
+    fi
+    local envfile="$SCRIPT_DIR/.env.$name"
+    [[ -f "$envfile" ]] || { echo "No agent called '$name' ($envfile not found)." >&2; return 1; }
+    _kimi_models | grep -qxF -- "$model" || { echo "Kimi Code has no model called '$model'." >&2; cmd_models >&2; return 1; }
+    _set_env_model "$envfile" "$model"
+    echo "'$name' now uses $model."
+    if systemctl --user is-active "kimi-agent@$name" &>/dev/null; then
+        systemctl --user restart "kimi-agent@$name" && echo "Restarted kimi-agent@$name"
+    fi
+}
+
 cmd_help() {
     cat <<'HELP'
 claude-agent.sh — Claude Code + Telegram/ntfy for server automation
+
+AGENTS (one Telegram bot per agent, each with its own model):
+  models                  List the models Kimi Code can use
+  new-agent <name> --model <model> --token <bot token> [--prompt "..."] [--start]
+                          Create an agent with the model you pick
+  set-model <name> <model>  Change an agent's model (restarts it if running)
 
 TELEGRAM BOT (two-way chat):
   bot start               Start the Telegram bot (run in tmux)
@@ -1279,6 +1522,9 @@ case "${1:-help}" in
     _bot_loop)        shift; cmd__bot_loop "$@" ;;
     _notify_hook)     shift; cmd__notify_hook "$@" ;;
     _get_pending_plan) _get_pending_plan ;;
+    models)           shift; cmd_models "$@" ;;
+    new-agent)        shift; cmd_new_agent "$@" ;;
+    set-model)        shift; cmd_set_model "$@" ;;
     help|--help|-h)   cmd_help ;;
     *)                echo "Unknown command: $1. Run '$SCRIPT_NAME help' for usage." >&2; exit 1 ;;
 esac

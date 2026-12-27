@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# agent-cli: run Kimi Code with the same flags the bot sends to `claude -p`.
+#
+# Input:  claude-style flags (-p, --output-format, --allowedTools, --resume,
+#         --model, --permission-mode plan, --append-system-prompt-file, ...)
+#         and the prompt as the last argument (after an optional --).
+# Output: one claude-style JSON object on stdout:
+#         {"result": "...", "session_id": "...", "is_error": false}
+#
+# The model can be closed (Claude via the anthropic provider) or open
+# (any provider added with `kimi provider ...`, for example local Ollama).
+# Pick it with --model, AGENT_MODEL, or default_model in ~/.kimi-code/config.toml.
+
+set -uo pipefail
+
+KIMI_BIN="${KIMI_BIN:-$HOME/.kimi-code/bin/kimi}"
+export KIMI_DISABLE_TELEMETRY=1
+
+model="${AGENT_MODEL:-}"
+resume=""
+plan=0
+sys_file=""
+prompt=""
+positional=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -p|--print)                 shift ;;
+        --output-format)            shift 2 ;;   # we always emit claude-style json
+        --allowedTools|--allowed-tools|--disallowedTools|--max-turns|--effort|--max-budget-usd|--name)
+                                    shift 2 ;;   # no kimi equivalent; prompt mode runs tools freely
+        --dangerously-skip-permissions|--verbose)
+                                    shift ;;
+        --permission-mode)          [[ "${2:-}" == "plan" ]] && plan=1; shift 2 ;;
+        --model)                    model="$2"; shift 2 ;;
+        --resume|-r)                resume="$2"; shift 2 ;;
+        --append-system-prompt-file) sys_file="$2"; shift 2 ;;
+        --)                         shift; positional+=("$@"); break ;;
+        *)                          positional+=("$1"); shift ;;
+    esac
+done
+
+if [[ ${#positional[@]} -gt 0 ]]; then
+    prompt="${positional[*]}"
+elif [[ ! -t 0 ]]; then
+    prompt="$(cat)"
+fi
+
+emit() {  # emit <result> <session_id> <is_error>
+    jq -n --arg r "$1" --arg s "$2" --argjson e "$3" \
+        '{result: $r, session_id: (if $s == "" then null else $s end), is_error: $e}'
+}
+
+if [[ -z "$prompt" ]]; then
+    emit "agent-cli: empty prompt" "" true
+    exit 2
+fi
+
+# Kimi has no --append-system-prompt flag and --agent-file cannot be combined
+# with --session. So the bot's system prompt goes in front of the FIRST message
+# of a session only; resumed sessions already have it in their history.
+if [[ -n "$sys_file" && -z "$resume" && -s "$sys_file" ]]; then
+    prompt="<system-instructions>
+$(cat "$sys_file")
+</system-instructions>
+
+$prompt"
+fi
+
+args=(-p --stdin --output-format stream-json)
+[[ -n "$model" ]]  && args+=(-m "$model")
+[[ -n "$resume" ]] && args+=(-S "$resume")
+# kimi refuses --plan together with --prompt, so plan mode is an instruction instead.
+if [[ $plan -eq 1 ]]; then
+    prompt="PLAN MODE: read and inspect as needed, but do NOT edit, create or delete any files and do NOT run commands that change anything. Reply with the plan only.
+
+$prompt"
+fi
+
+errfile="$(mktemp)"
+trap 'rm -f "$errfile"' EXIT
+
+out="$(printf '%s' "$prompt" | "$KIMI_BIN" "${args[@]}" 2>"$errfile")"
+code=$?
+
+# Final answer = text of the last assistant message that has content.
+result="$(printf '%s\n' "$out" | jq -rs '
+    [ .[] | select(.role == "assistant" and (.content // "") != "") | .content
+      | if type == "array" then (map(select(.type == "text") | .text) | join("")) else . end ]
+    | last // ""' 2>/dev/null)"
+session="$(printf '%s\n' "$out" | jq -rs '
+    [ .[] | select(.type == "session.resume_hint") | .session_id ] | last // ""' 2>/dev/null)"
+
+if [[ $code -ne 0 ]]; then
+    err="$(cat "$errfile")"
+    [[ -z "$err" ]] && err="$(printf '%s\n' "$out" | grep -v '^{' )"
+    emit "Error: ${err:-kimi exited $code}" "$session" true
+    exit "$code"
+fi
+
+emit "$result" "$session" false
